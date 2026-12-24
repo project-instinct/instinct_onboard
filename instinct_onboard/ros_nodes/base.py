@@ -203,6 +203,14 @@ class RealNode(Node):
         )
         return True
 
+    def get_midware_version_info(self) -> str:
+        """Return robot middleware/firmware version info for logging and debugging.
+
+        Subclasses for OEMs that expose middleware version metadata should override
+        this method. Do not use the returned value for control logic.
+        """
+        return ""
+
     @abstractmethod
     def _publish_motor_cmd(
         self,
