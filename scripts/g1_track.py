@@ -1,6 +1,5 @@
 import os
 import signal
-import socket
 import subprocess
 import sys
 
@@ -232,7 +231,6 @@ def main(args):
                 low_cmd_topic=node.low_cmd_topic,
                 startup_step_size=args.startup_step_size,
                 kpkd_factor=args.kpkd_factor,
-                hostname=socket.gethostname(),
             )
             monitor_proc = subprocess.Popen(
                 [

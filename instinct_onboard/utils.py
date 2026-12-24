@@ -1,8 +1,10 @@
 import os
 import re
 import signal
+import socket
 import subprocess
 import time
+import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional, Sequence
 
@@ -620,15 +622,37 @@ def collect_compute_load_info(companion_keywords: Sequence[str] | None = None) -
     return info
 
 
+def get_mac_address() -> str | None:
+    """Return the host MAC address as ``aa:bb:cc:dd:ee:ff``, or ``None`` if unavailable."""
+    try:
+        node = uuid.getnode()
+    except Exception:
+        return None
+    # Reject the random fallback address (multicast bit set in the first octet).
+    if (node >> 40) & 0x01:
+        return None
+    return ":".join(f"{(node >> shift) & 0xFF:02x}" for shift in range(40, -1, -8))
+
+
 def log_deployment_info(log_dir: str, **info) -> None:
     """Write deployment metadata as YAML to ``<log_dir>/deployment_info.yaml``.
 
-    A ``compute_load_info`` section (CPU load, per-core utilization, CPU affinity and
-    scheduler policy of this process and of companion processes such as ``rosbag``)
-    is appended automatically so every caller records it without extra plumbing.
-    ``info`` may supply its own ``compute_load_info`` to override the probe.
+    ``robot_host_name``, ``robot_mac_address``, and ``compute_load_info`` (CPU load,
+    per-core utilization, CPU affinity and scheduler policy of this process and of
+    companion processes such as ``rosbag``) are appended automatically so every caller
+    records them without extra plumbing. ``info`` may supply any of these keys to
+    override the automatic probe.
     """
     out_path = os.path.join(log_dir, "deployment_info.yaml")
+    if "robot_host_name" not in info:
+        try:
+            info["robot_host_name"] = socket.gethostname()
+        except Exception as e:  # never block a deployment on a diagnostic
+            info["robot_host_name"] = f"probe failed: {e}"
+    if "robot_mac_address" not in info:
+        mac = get_mac_address()
+        if mac is not None:
+            info["robot_mac_address"] = mac
     if "compute_load_info" not in info:
         try:
             info["compute_load_info"] = collect_compute_load_info()
