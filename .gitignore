@@ -207,3 +207,5 @@ build/
 rosbags
 models
 instinct-venv
+training_logs/
+deployment_logs/
