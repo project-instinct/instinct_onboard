@@ -78,3 +78,23 @@ This is the onboard code for Project Instinct. Dsgiend for supporting the infere
 - In `instinct_onboard/agents/`, you can find the agents that are used to run the network (as well as collect the observations).
 
 - Do NOT scale the action of the network output. The action scaling happens in the ros node side.
+
+## Maintenance & Logging Utilities
+
+- `instinct_onboard.sh`: Helper script to manage the environment and repository:
+    - `./instinct_onboard.sh -c [NAME]`: Create a conda environment matching `ROS_DISTRO` (default `humble`).
+    - `./instinct_onboard.sh -i`: Install `instinct_onboard` in editable mode (handles Jetson `aarch64` `onnxruntime-gpu` and optional CPU OpenCV).
+    - `./instinct_onboard.sh -r`: Build `ros2_numpy` and `motion_target_msgs` in `../colcon_ws`.
+    - `./instinct_onboard.sh -f`: Run `pre-commit run --all-files`.
+    - `./instinct_onboard.sh -p [ARGS...]`: Run Python from the active environment.
+
+- `instinct_onboard/system_monitor.py`: Standalone, robot-agnostic ROS2 health monitor that publishes `/system_monitor/diagnostics` (`diagnostic_msgs/DiagnosticArray`) with host CPU/RAM/thermal/disk metrics and optional per-process stats:
+    ```bash
+    python -m instinct_onboard.system_monitor --pid <PID> --bagdir <LOG_DIR> --interval 1.0
+    ```
+
+- Deployment logging and rosbag helpers in `instinct_onboard/utils.py`:
+    - `make_deployment_log_dir(run_name)`: Creates a unique `deployment_logs/<YYYYMMDDHHMM>_<run_name>/` (appending `_<n>` on collision).
+    - `log_git_repo_status(log_dir, repo_dir)`: Saves commit, branch, status, and diff.
+    - `get_mac_address()` / `collect_compute_load_info(companion_keywords=("rosbag",))` / `log_deployment_info(log_dir, **info)`: Records deployment metadata (`robot_host_name`, `robot_mac_address`, and CPU load/affinity/scheduler info by default) into `deployment_info.yaml`.
+    - `start_rosbag_recording(...)`, `RosbagRecorderGroup`, `merge_rosbag_recordings(...)`: Manages single or grouped MCAP rosbag recording, safe shutdown verification, and verified merging.

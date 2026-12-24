@@ -1,10 +1,14 @@
 import os
+import signal
+import subprocess
 import sys
+import time
 
 import numpy as np
 import rclpy
 import yaml
 from geometry_msgs.msg import TransformStamped
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from tf2_ros import TransformBroadcaster
 
@@ -12,6 +16,13 @@ from instinct_onboard.agents.base import AgentStatus, ColdStartAgent
 from instinct_onboard.agents.tracking_agent import TrackerAgent
 from instinct_onboard.joystick import UnitreeJoyStick
 from instinct_onboard.ros_nodes.unitree import UnitreeNode
+from instinct_onboard.system_monitor import DIAG_TOPIC
+from instinct_onboard.utils import (
+    log_deployment_info,
+    log_git_repo_status,
+    make_deployment_log_dir,
+    start_rosbag_recording,
+)
 
 """
 G1 Tracking Node
@@ -37,6 +48,10 @@ Command-Line Arguments:
                               Startup step size for cold start agent (default: 0.2)
         --nodryrun            Disable dry run mode (default: False, runs in dry run mode)
         --kpkd_factor FLOAT   KP/KD gain multiplier for cold start agent (default: 1.0)
+        --record              Log deployment metadata/git status, launch system_monitor,
+                              and record an MCAP rosbag under deployment_logs/ (default: False)
+        --monitor_interval FLOAT
+                              Diagnostics publish period in seconds when --record is set (default: 1.0)
         --debug                Enable debug mode with debugpy (listens on 0.0.0.0:6789)
 
 Agent Workflow:
@@ -184,7 +199,8 @@ def main(args):
     )
 
     # Wire up the wireless controller (joystick) for agent switching.
-    joystick = UnitreeJoyStick(node)
+    joystick_topic = "/wirelesscontroller"
+    joystick = UnitreeJoyStick(node, joy_stick_topic=joystick_topic)
     node._joystick = joystick
 
     tracking_agent = TrackerAgent(
@@ -198,14 +214,112 @@ def main(args):
     node.register_agent("tracking", tracking_agent)
 
     node.start_ros_handlers()
-    node.get_logger().info("G1TrackingNode is ready to run.")
+    monitor_proc = None
+    rosbag_proc = None
     try:
+        if args.record:
+            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            run_name = f"g1_track_{'dryrun' if node.dryrun else 'nodryrun'}"
+            log_dir = make_deployment_log_dir(run_name)
+            log_git_repo_status(log_dir, repo_root)
+            monitor_proc = subprocess.Popen(
+                [
+                    "nice",
+                    "-n",
+                    "10",
+                    sys.executable,
+                    "-m",
+                    "instinct_onboard.system_monitor",
+                    "--pid",
+                    str(os.getpid()),
+                    "--bagdir",
+                    log_dir,
+                    "--interval",
+                    str(args.monitor_interval),
+                ]
+            )
+            tf_static_qos = QoSProfile(
+                depth=100,
+                history=HistoryPolicy.KEEP_LAST,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            )
+            record_topics = {
+                "/rosout": None,
+                "/tf": None,
+                "/tf_static": tf_static_qos,
+                "/parameter_events": None,
+                node.low_state_topic: None,
+                node.low_cmd_topic: None,
+                joystick_topic: None,
+                "/lf/bmsstate": None,
+                "/joint_states": None,
+                "/raw_actions": None,
+                DIAG_TOPIC: None,
+            }
+            if node.imu_state_topic is not None:
+                record_topics[node.imu_state_topic] = None
+            rosbag_proc = start_rosbag_recording(log_dir, record_topics)
+            bag_path = os.path.join(log_dir, "rosbag")
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if rosbag_proc.poll() is not None or os.path.isdir(bag_path):
+                    break
+                time.sleep(0.1)
+            log_deployment_info(
+                log_dir,
+                script="g1_track.py",
+                argv=sys.argv,
+                logdir=args.logdir,
+                motion_dir=args.motion_dir,
+                dryrun=node.dryrun,
+                robot_class_name=node.robot_class_name,
+                low_cmd_topic=node.low_cmd_topic,
+                startup_step_size=args.startup_step_size,
+                kpkd_factor=args.kpkd_factor,
+            )
+            if rosbag_proc.poll() is not None:
+                raise RuntimeError(f"ros2 bag record exited immediately with code {rosbag_proc.returncode}.")
+            if not os.path.isdir(bag_path):
+                node.get_logger().warn(f"rosbag directory '{bag_path}' not created within 5s; recorder still running.")
+
+            def _check_rosbag_alive():
+                if rosbag_proc.poll() is not None:
+                    node.get_logger().error(
+                        f"ros2 bag record exited unexpectedly with code {rosbag_proc.returncode}.",
+                        throttle_duration_sec=5.0,
+                    )
+
+            node.rosbag_watch_timer = node.create_timer(1.0, _check_rosbag_alive)
+            node.get_logger().info(f"Recording deployment logs and rosbag to '{log_dir}'.")
+
+        node.get_logger().info("G1TrackingNode is ready to run.")
         rclpy.spin(node)
     except KeyboardInterrupt:
         print("Keyboard interrupt received, shutting down...")
     finally:
+        if rosbag_proc is not None:
+            if rosbag_proc.poll() is None:
+                rosbag_proc.send_signal(signal.SIGINT)
+                try:
+                    rosbag_proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    print(
+                        f"Rosbag recorder PID {rosbag_proc.pid} did not exit in 30s; leaving it running to avoid "
+                        f"corrupting the bag. Stop it manually with: kill -INT {rosbag_proc.pid}"
+                    )
+            if rosbag_proc.returncode is not None and rosbag_proc.returncode not in (0, -signal.SIGINT):
+                print(f"ERROR: ros2 bag record exited with unexpected code {rosbag_proc.returncode}.")
+        if monitor_proc is not None and monitor_proc.poll() is None:
+            monitor_proc.terminate()
+            try:
+                monitor_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                monitor_proc.kill()
+                monitor_proc.wait()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
         print("Node shutdown complete.")
 
 
@@ -240,6 +354,18 @@ if __name__ == "__main__":
         type=float,
         default=1.0,
         help="KPKD factor for the cold start agent (default: 1.0)",
+    )
+    parser.add_argument(
+        "--record",
+        action="store_true",
+        default=False,
+        help="Log deployment info/git status, run system_monitor, and record rosbag (default: False)",
+    )
+    parser.add_argument(
+        "--monitor_interval",
+        type=float,
+        default=1.0,
+        help="Diagnostics publish period in seconds when --record is set (default: 1.0)",
     )
     parser.add_argument(
         "--debug",
