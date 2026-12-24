@@ -272,15 +272,22 @@ def _depth_to_ros_pointcloud_msg(
 
 
 def make_deployment_log_dir(run_name: str) -> str:
-    """Create and return a timestamped deployment log directory.
+    """Create and return a unique timestamped deployment log directory.
 
-    Returns ``<repo_root>/deployment_logs/<YYYYMMDDHHMM>_<run_name>/``.
+    Returns ``<repo_root>/deployment_logs/<YYYYMMDDHHMM>_<run_name>/`` (appending
+    ``_<n>`` if a directory with that name already exists).
     """
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     timestamp = datetime.now().strftime("%Y%m%d%H%M")
-    path = os.path.join(repo_root, "deployment_logs", f"{timestamp}_{run_name}")
-    os.makedirs(path, exist_ok=True)
-    return path
+    base = os.path.join(repo_root, "deployment_logs", f"{timestamp}_{run_name}")
+    suffix = 0
+    while True:
+        path = base if suffix == 0 else f"{base}_{suffix}"
+        try:
+            os.makedirs(path, exist_ok=False)
+            return path
+        except FileExistsError:
+            suffix += 1
 
 
 def log_git_repo_status(log_dir: str, repo_dir: str) -> None:
@@ -305,7 +312,12 @@ def log_git_repo_status(log_dir: str, repo_dir: str) -> None:
                 encoding="utf-8",
                 errors="replace",
             )
-            sections.append(f"=== {label} ===\n{result.stdout.strip()}\n")
+            body = result.stdout.strip()
+            if result.returncode != 0:
+                err = result.stderr.strip()
+                suffix = f"[exit {result.returncode}: {err}]" if err else f"[exit {result.returncode}]"
+                body = f"{body}\n{suffix}" if body else suffix
+            sections.append(f"=== {label} ===\n{body}\n")
         except (FileNotFoundError, subprocess.TimeoutExpired) as e:
             sections.append(f"=== {label} ===\n[error: {e}]\n")
     with open(out_path, "w", encoding="utf-8") as f:
@@ -506,16 +518,22 @@ def _companion_processes(keywords: Sequence[str]) -> list[dict]:
         if not argv:
             continue
         launcher = os.path.basename(argv[0].decode("utf-8", "replace"))
+        arg_idx = 1
         if launcher.startswith("python") and len(argv) > 1:
             # Python processes launch a script or module, so the interesting name is the argument.
             # ``python -c ...`` has no script path, so the interpreter name is kept.
             if argv[1] == b"-c":
                 launcher = ""
+                arg_idx = len(argv)
             elif argv[1] in (b"-m", b"-u", b"-O"):
                 launcher = argv[2].decode("utf-8", "replace") if len(argv) > 2 else ""
+                arg_idx = 3
             else:
                 launcher = argv[1].decode("utf-8", "replace")
+                arg_idx = 2
         needle = os.path.basename(launcher).lower()
+        if needle == "ros2" and argv[arg_idx : arg_idx + 2] == [b"bag", b"record"]:
+            needle = "rosbag"
         matched = [keyword for keyword in keywords if keyword in needle]
         if not matched:
             continue
@@ -987,6 +1005,8 @@ def start_rosbag_recording(
     recording_groups: dict[str, tuple[str, str | None]] | None = None,
     max_cache_size: int | None = None,
     env: dict[str, str] | None = None,
+    cpus: str | None = None,
+    nice: int | None = None,
 ) -> subprocess.Popen | RosbagRecorderGroup:
     """Launch ``ros2 bag record`` in the background and return the process handle.
 
@@ -1006,8 +1026,14 @@ def start_rosbag_recording(
         max_cache_size: Optional rosbag2 cache size in bytes for each recorder.
         env: Optional environment for the recorder process. When omitted, the
             parent environment is inherited.
+        cpus: Optional CPU list for ``taskset -c`` (e.g. ``"7"`` or ``"4-7"``)
+            applied via command prefix so the recorder does not inherit the
+            control loop's affinity.
+        nice: Optional niceness adjustment for ``nice -n`` (e.g. ``10``)
+            applied via command prefix.
 
-    The caller must call ``.terminate()`` and ``.wait()`` on shutdown.
+    On shutdown, send ``SIGINT`` and call ``.wait()`` on a single recorder
+    process; call ``.terminate()`` and ``.wait()`` on a ``RosbagRecorderGroup``.
     """
     if topic_regex is not None and recording_groups:
         raise ValueError("topic_regex cannot be combined with recording_groups.")
@@ -1024,7 +1050,12 @@ def start_rosbag_recording(
             yaml.dump(qos_overrides, f, default_flow_style=False, sort_keys=False)
 
     def build_command(output_name: str, include: str | None, exclude: str | None, group_topics) -> list[str]:
-        command = ["ros2", "bag", "record", "-o", os.path.join(bag_dir, output_name), "-s", "mcap"]
+        command: list[str] = []
+        if nice is not None:
+            command += ["nice", "-n", str(nice)]
+        if cpus is not None:
+            command += ["taskset", "-c", str(cpus)]
+        command += ["ros2", "bag", "record", "-o", os.path.join(bag_dir, output_name), "-s", "mcap"]
         if max_cache_size is not None:
             command += ["--max-cache-size", str(max_cache_size)]
         if qos_overrides:

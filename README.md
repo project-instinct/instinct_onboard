@@ -94,7 +94,7 @@ This is the onboard code for Project Instinct. Dsgiend for supporting the infere
     ```
 
 - Deployment logging and rosbag helpers in `instinct_onboard/utils.py`:
-    - `make_deployment_log_dir(run_name)`: Creates `deployment_logs/<YYYYMMDDHHMM>_<run_name>/`.
+    - `make_deployment_log_dir(run_name)`: Creates a unique `deployment_logs/<YYYYMMDDHHMM>_<run_name>/` (appending `_<n>` on collision).
     - `log_git_repo_status(log_dir, repo_dir)`: Saves commit, branch, status, and diff.
     - `get_mac_address()` / `collect_compute_load_info(companion_keywords=("rosbag",))` / `log_deployment_info(log_dir, **info)`: Records deployment metadata (`robot_host_name`, `robot_mac_address`, and CPU load/affinity/scheduler info by default) into `deployment_info.yaml`.
     - `start_rosbag_recording(...)`, `RosbagRecorderGroup`, `merge_rosbag_recordings(...)`: Manages single or grouped MCAP rosbag recording, safe shutdown verification, and verified merging.

@@ -143,7 +143,8 @@ class GenericSystemMonitor(Node):
     # ---------------------------------------------------------------- statuses
     def _host_status(self):
         m = self._host_metrics()
-        level, msg = OK, f"cpu {m.get('cpu_pct', 0.0):.0f}%, ram {m['ram_used_mb']:.0f}/{m['ram_total_mb']:.0f} MiB"
+        cpu_str = f"{m['cpu_pct']:.0f}%" if "cpu_pct" in m else "n/a"
+        level, msg = OK, f"cpu {cpu_str}, ram {m['ram_used_mb']:.0f}/{m['ram_total_mb']:.0f} MiB"
         if m["ram_total_mb"] and m["ram_avail_mb"] / m["ram_total_mb"] < 0.05:
             level, msg = WARN, f"low RAM: {m['ram_avail_mb']:.0f} MiB free"
         elif m["disk_free_pct"] == m["disk_free_pct"] and m["disk_free_pct"] < 5.0:
@@ -155,7 +156,7 @@ class GenericSystemMonitor(Node):
             level,
             msg,
             {
-                "cpu_pct": _fmt(m.get("cpu_pct", 0.0)),
+                "cpu_pct": _fmt(m.get("cpu_pct")),
                 "load_1m": _fmt(m.get("load_1m"), "{:.2f}"),
                 "load_5m": _fmt(m.get("load_5m"), "{:.2f}"),
                 "load_15m": _fmt(m.get("load_15m"), "{:.2f}"),
@@ -206,13 +207,16 @@ def main(argv=None):
     parser.add_argument("--bagdir", type=str, default=None, help="path for the disk-free check")
     parser.add_argument("--interval", type=float, default=1.0, help="diagnostics period (s)")
     args = parser.parse_args(argv)
+    if args.interval <= 0:
+        parser.error("--interval must be > 0")
 
     rclpy.init(args=None)
     node = GenericSystemMonitor(args)
 
     def _shutdown(_signum, _frame):
         _stderr("[system_monitor] signal received, shutting down")
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
